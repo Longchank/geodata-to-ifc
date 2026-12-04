@@ -153,6 +153,9 @@ re-running on a different site stays self-contained. Override with `--false-orig
 Datum (`SWEREF99`) and vertical datum (`RH2000`, EPSG:5613) have no CityGML-standard field to
 detect from and remain documented Sweden-specific constants.
 
+[GEOREFERENCING.md](../GEOREFERENCING.md) walks through every step with a worked example, explains
+why each choice was made, and lists what to change if a requirement changes.
+
 ## Input validation
 
 Every input is checked **before any of them is parsed**, so a bad file in a batch fails at the

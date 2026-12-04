@@ -119,6 +119,10 @@ Builds the IFC directly with `ifcopenshell` and adds what a reference model need
 - **Per-type display colour**, via `IfcStyledItem`/`IfcSurfaceStyle`, one shared style entity per
   distinct colour rather than one per object.
 
+[GEOREFERENCING.md](../GEOREFERENCING.md) walks through the georeferencing steps, including the
+CityJSON quantization in stage 1, with a worked example, the reasoning, and what to change if
+needed.
+
 ### Type mapping
 
 Read from [`schema.json`](schema.json), keyed by `feature:typ` directly.

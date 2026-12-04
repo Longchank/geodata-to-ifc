@@ -18,6 +18,8 @@ a proprietary format.
 Both pipelines write to the **same georeferencing convention**, so their outputs load together in
 one coordinate system.
 
+Planned and open work is tracked in [TODO.md](TODO.md).
+
 ## Quick start
 
 Python 3.10 or newer.
@@ -51,7 +53,9 @@ Run any of them with `--help` for the full option list.
 - **Georeferencing follows the buildingSMART method**: geometry is stored in project-local
   coordinates relative to a *false origin*, and `IfcMapConversion` + `IfcProjectedCRS` carry the
   offset back to true map coordinates. This keeps coordinates small (CAD tools lose precision
-  with raw SWEREF99 values in the millions) while remaining unambiguously georeferenced.
+  with raw SWEREF99 values in the millions) while remaining unambiguously georeferenced. See
+  [GEOREFERENCING.md](GEOREFERENCING.md) for the full chain step by step, the reasoning behind
+  each choice, and what to change if a requirement changes.
 - **Nothing about the location is hardcoded.** Both pipelines read the CRS from each input file's
   own metadata and derive the false origin from the data's own extent. A file from anywhere in
   Sweden converts correctly.
