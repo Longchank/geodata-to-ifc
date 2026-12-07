@@ -522,6 +522,11 @@ DEFAULT_IFC_VERSION = "4.3"
 CRS_DATUM       = "SWEREF99"
 CRS_VERTICAL    = "RH2000"  # EPSG:5613
 
+# TrueNorth written unless --true-north is given: grid north, i.e. the local Y
+# axis. Off by default until BIM tools are verified not to apply TrueNorth as a
+# rotation on top of IfcMapConversion (see GEOREFERENCING.md, "True north").
+GRID_NORTH = (0.0, 1.0)
+
 # CityGML-type -> IFC-class mapping, the Pset name, and attribute IFC types all
 # live in schema.json (sibling file, --schema PATH overrides) — see load_schema.
 DEFAULT_SCHEMA_PATH = Path(__file__).parent / "schema.json"
@@ -704,12 +709,12 @@ def identity_placement(f: ifcopenshell.file):
     return f.create_entity("IfcLocalPlacement", RelativePlacement=axis2placement)
 
 
-def create_context(f: ifcopenshell.file):
+def create_context(f: ifcopenshell.file, true_north_xy: tuple[float, float]):
     origin = f.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0, 0.0))
     z = f.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0))
     x = f.create_entity("IfcDirection", DirectionRatios=(1.0, 0.0, 0.0))
     axis2placement = f.create_entity("IfcAxis2Placement3D", Location=origin, Axis=z, RefDirection=x)
-    true_north = f.create_entity("IfcDirection", DirectionRatios=(0.0, 1.0))
+    true_north = f.create_entity("IfcDirection", DirectionRatios=true_north_xy)
     context = f.create_entity("IfcGeometricRepresentationContext",
                                ContextType="Model", CoordinateSpaceDimension=3,
                                Precision=1e-5, WorldCoordinateSystem=axis2placement,
@@ -754,6 +759,46 @@ def ref_lat_lon_elev(false_origin, epsg_code: int):
     except Exception as e:
         print(f"Warning: could not compute RefLatitude/RefLongitude ({e})", file=sys.stderr)
         return None, None, None
+
+
+def compute_true_north(centre, epsg_code: int) -> tuple[float, float]:
+    """Direction of geographic north at `centre` (E, N in the input CRS), as a
+    unit vector in the model's local X/Y axes. Those are the grid axes, since
+    IfcMapConversion carries no rotation, so the grid step between two points
+    0.00005° south and north of the centre on its meridian *is* the TrueNorth
+    vector: no sign convention to get wrong. (Stepping symmetrically around the
+    centre, not from it, keeps the result on pyproj's meridian convergence to
+    ~1e-9° even far north.)
+
+    Raises ValueError rather than falling back to grid north: nothing that
+    affects georeferencing is guessed."""
+    if centre is None:
+        raise ValueError("--true-north: the input has no geometry to compute true north from.")
+    try:
+        from pyproj import Transformer
+        to_geo = Transformer.from_crs(f"EPSG:{epsg_code}", "EPSG:4326", always_xy=True)
+        to_grid = Transformer.from_crs("EPSG:4326", f"EPSG:{epsg_code}", always_xy=True)
+        # errcheck: without it pyproj returns inf for a failed point instead of raising.
+        lon, lat = to_geo.transform(centre[0], centre[1], errcheck=True)
+        e0, n0 = to_grid.transform(lon, lat - 5e-5, errcheck=True)
+        e1, n1 = to_grid.transform(lon, lat + 5e-5, errcheck=True)
+    except Exception as e:  # ImportError, CRSError, ProjError: all fatal here
+        raise ValueError(f"--true-north: could not compute true north for EPSG:{epsg_code} "
+                         f"at E={centre[0]} N={centre[1]} ({e}).") from e
+    de, dn = e1 - e0, n1 - n0
+    length = math.hypot(de, dn)
+    if not (math.isfinite(length) and length > 0):
+        raise ValueError(f"--true-north: pyproj returned an unusable direction for "
+                         f"EPSG:{epsg_code} at E={centre[0]} N={centre[1]}.")
+    return de / length, dn / length
+
+
+def describe_true_north(true_north_xy: tuple[float, float], centre) -> str:
+    if true_north_xy == GRID_NORTH:
+        return "grid north (0, 1); --true-north computes the real direction"
+    angle = math.degrees(math.atan2(-true_north_xy[0], true_north_xy[1]))
+    return (f"{angle:+.4f}° from grid north (anticlockwise positive), "
+            f"computed at E={centre[0]:.3f} N={centre[1]:.3f}")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1016,11 +1061,12 @@ def parse_gml_files(paths: list[Path]) -> tuple[dict, int, str]:
 
 def convert(ctx: dict, project_name: str, false_origin: tuple,
             epsg_code: int, crs_name: str, schema: dict,
-            ifc_schema: str) -> tuple[ifcopenshell.file, dict]:
+            ifc_schema: str, true_north_xy: tuple[float, float] = GRID_NORTH
+            ) -> tuple[ifcopenshell.file, dict]:
     f = ifcopenshell.file(schema=ifc_schema)
     owner_history = create_owner_history(f)
     units = create_units(f)
-    context, body_context = create_context(f)
+    context, body_context = create_context(f, true_north_xy)
     create_projected_crs_and_map_conversion(f, context, false_origin, crs_name)
 
     project = f.create_entity("IfcProject", GlobalId=guid.new(), OwnerHistory=owner_history,
@@ -1126,7 +1172,7 @@ def _format_detail(detail: dict | None) -> str:
 
 def print_report(in_paths: list[Path], path_out: Path, ctx: dict, stats: dict,
                   dry_run: bool, false_origin: tuple, crs_name: str, schema: dict,
-                  ifc_version: str) -> None:
+                  ifc_version: str, true_north_text: str) -> None:
     ifc_schema, ifc_label = IFC_VERSIONS[ifc_version]
     width = 60
     print("─" * width)
@@ -1141,6 +1187,7 @@ def print_report(in_paths: list[Path], path_out: Path, ctx: dict, stats: dict,
     print(f"  Schema      : {ifc_schema}  ({ifc_label})")
     print(f"  CRS         : {crs_name}, vertical {CRS_VERTICAL}")
     print(f"  False origin: E={false_origin[0]}  N={false_origin[1]}  Z={false_origin[2]}")
+    print(f"  True north  : {true_north_text}")
     print()
 
     cstats = ctx["stats"]
@@ -1223,6 +1270,11 @@ def main():
                          help="IFC schema to write: 4.3 = IFC4X3_ADD2, 4 = IFC4 "
                               f"(default: {DEFAULT_IFC_VERSION}). IFC4 has no road/pavement "
                               "classes — see ifc_schema_overrides in schema.json.")
+    parser.add_argument("--true-north", action="store_true",
+                         help="Write the real direction of geographic north to TrueNorth, "
+                              "computed with pyproj at the centre of the data. Default: grid "
+                              "north (0, 1). The run stops if it cannot be computed. "
+                              "See GEOREFERENCING.md.")
     args = parser.parse_args()
     ifc_schema = IFC_VERSIONS[args.ifc_version][0]
 
@@ -1253,24 +1305,34 @@ def main():
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
+    extent = ctx["vs"].extent()
     if args.false_origin:
         e, n, *rest = args.false_origin
         false_origin = (e, n, rest[0] if rest else 0.0)
     else:
-        extent = ctx["vs"].extent()
         false_origin = (extent[0], extent[1], extent[2]) if extent else (0.0, 0.0, 0.0)
+
+    # Computed before anything is built, so a failure leaves no output behind.
+    centre = ((extent[0] + extent[3]) / 2, (extent[1] + extent[4]) / 2) if extent else None
+    true_north_xy = GRID_NORTH
+    if args.true_north:
+        try:
+            true_north_xy = compute_true_north(centre, epsg_code)
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
 
     path_out = Path(args.output) if args.output else Path(__file__).resolve().parent / "model.ifc"
 
     print("\nConverting…")
     ifc_file, stats = convert(ctx, args.project_name, false_origin, epsg_code, crs_name, schema,
-                              ifc_schema)
+                              ifc_schema, true_north_xy)
 
     if not args.dry_run:
         ifc_file.write(str(path_out))
 
     print_report(in_paths, path_out, ctx, stats, args.dry_run, false_origin, crs_name, schema,
-                 args.ifc_version)
+                 args.ifc_version, describe_true_north(true_north_xy, centre))
 
 
 if __name__ == "__main__":

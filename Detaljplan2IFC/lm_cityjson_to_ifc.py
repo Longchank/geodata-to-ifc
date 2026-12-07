@@ -25,6 +25,7 @@ known limitations.
 
 import re
 import json
+import math
 import sys
 import time
 import argparse
@@ -45,7 +46,7 @@ IFC_VERSIONS = {
     "4.3": ("IFC4X3_ADD2", "IFC 4.3.2.0"),
     "4":   ("IFC4",        "IFC 4.0.2.1"),
 }
-DEFAULT_IFC_VERSION = "4"
+DEFAULT_IFC_VERSION = "4.3"
 
 # False project origin, in the source file's own CRS map coordinates.
 # All IFC geometry is stored relative to this point; IfcMapConversion
@@ -63,6 +64,11 @@ DEFAULT_IFC_VERSION = "4"
 # EPSG-to-zone-name lookup table is needed.
 CRS_DATUM       = "SWEREF99"
 CRS_VERTICAL    = "RH2000"  # EPSG:5613
+
+# TrueNorth written unless --true-north is given: grid north, i.e. the local Y
+# axis. Off by default until BIM tools are verified not to apply TrueNorth as a
+# rotation on top of IfcMapConversion (see GEOREFERENCING.md, "True north").
+GRID_NORTH = (0.0, 1.0)
 
 DEFAULT_SCHEMA_PATH = Path(__file__).parent / "schema.json"
 
@@ -131,6 +137,20 @@ def resolve_entry(entry: dict, ifc_schema: str) -> dict:
     merged = {k: v for k, v in entry.items() if k != "ifc_schema_overrides"}
     merged.update(entry.get("ifc_schema_overrides", {}).get(ifc_schema, {}))
     return merged
+
+
+def is_spatial_zone(ifc_class: str, ifc_schema: str) -> bool:
+    """True for IfcSpatialZone and its subtypes, read from the IFC schema's own
+    inheritance. The spec calls a spatial zone "a non-hierarchical and
+    potentially overlapping decomposition of the project" and reserves
+    IfcRelContainedInSpatialStructure for hierarchical containment, so a zone is
+    referenced from the site (IfcRelReferencedInSpatialStructure) instead."""
+    ent = ifc_wrapper.schema_by_name(ifc_schema).declaration_by_name(ifc_class).as_entity()
+    while ent is not None:
+        if ent.name() == "IfcSpatialZone":
+            return True
+        ent = ent.supertype()
+    return False
 
 
 def schema_entry_for(cityobject: dict, schema: dict, ifc_schema: str) -> dict:
@@ -207,12 +227,12 @@ def identity_placement(f: ifcopenshell.file):
     return f.create_entity("IfcLocalPlacement", RelativePlacement=axis2placement)
 
 
-def create_context(f: ifcopenshell.file):
+def create_context(f: ifcopenshell.file, true_north_xy: tuple[float, float]):
     origin = f.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0, 0.0))
     z = f.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0))
     x = f.create_entity("IfcDirection", DirectionRatios=(1.0, 0.0, 0.0))
     axis2placement = f.create_entity("IfcAxis2Placement3D", Location=origin, Axis=z, RefDirection=x)
-    true_north = f.create_entity("IfcDirection", DirectionRatios=(0.0, 1.0))
+    true_north = f.create_entity("IfcDirection", DirectionRatios=true_north_xy)
     context = f.create_entity("IfcGeometricRepresentationContext",
                                ContextType="Model", CoordinateSpaceDimension=3,
                                Precision=1e-5, WorldCoordinateSystem=axis2placement,
@@ -271,6 +291,59 @@ def ref_lat_lon_elev(false_origin, epsg_code: int):
     except Exception as e:
         print(f"Warning: could not compute RefLatitude/RefLongitude ({e})", file=sys.stderr)
         return None, None, None
+
+
+def data_centre(cj: dict):
+    """Centre of the CityJSON vertices' horizontal extent, in map coordinates,
+    or None if there are no vertices."""
+    verts = cj.get("vertices") or []
+    if not verts:
+        return None
+    scale, translate = cj["transform"]["scale"], cj["transform"]["translate"]
+    xs = [v[0] for v in verts]
+    ys = [v[1] for v in verts]
+    return ((min(xs) + max(xs)) / 2 * scale[0] + translate[0],
+            (min(ys) + max(ys)) / 2 * scale[1] + translate[1])
+
+
+def compute_true_north(centre, epsg_code: int) -> tuple[float, float]:
+    """Direction of geographic north at `centre` (E, N in the input CRS), as a
+    unit vector in the model's local X/Y axes. Those are the grid axes, since
+    IfcMapConversion carries no rotation, so the grid step between two points
+    0.00005° south and north of the centre on its meridian *is* the TrueNorth
+    vector: no sign convention to get wrong. (Stepping symmetrically around the
+    centre, not from it, keeps the result on pyproj's meridian convergence to
+    ~1e-9° even far north.) Same function as in GML2IFC/gml_to_ifc.py.
+
+    Raises ValueError rather than falling back to grid north: nothing that
+    affects georeferencing is guessed."""
+    if centre is None:
+        raise ValueError("--true-north: the input has no geometry to compute true north from.")
+    try:
+        from pyproj import Transformer
+        to_geo = Transformer.from_crs(f"EPSG:{epsg_code}", "EPSG:4326", always_xy=True)
+        to_grid = Transformer.from_crs("EPSG:4326", f"EPSG:{epsg_code}", always_xy=True)
+        # errcheck: without it pyproj returns inf for a failed point instead of raising.
+        lon, lat = to_geo.transform(centre[0], centre[1], errcheck=True)
+        e0, n0 = to_grid.transform(lon, lat - 5e-5, errcheck=True)
+        e1, n1 = to_grid.transform(lon, lat + 5e-5, errcheck=True)
+    except Exception as e:  # ImportError, CRSError, ProjError: all fatal here
+        raise ValueError(f"--true-north: could not compute true north for EPSG:{epsg_code} "
+                         f"at E={centre[0]} N={centre[1]} ({e}).") from e
+    de, dn = e1 - e0, n1 - n0
+    length = math.hypot(de, dn)
+    if not (math.isfinite(length) and length > 0):
+        raise ValueError(f"--true-north: pyproj returned an unusable direction for "
+                         f"EPSG:{epsg_code} at E={centre[0]} N={centre[1]}.")
+    return de / length, dn / length
+
+
+def describe_true_north(true_north_xy: tuple[float, float], centre) -> str:
+    if true_north_xy == GRID_NORTH:
+        return "grid north (0, 1); --true-north computes the real direction"
+    angle = math.degrees(math.atan2(-true_north_xy[0], true_north_xy[1]))
+    return (f"{angle:+.4f}° from grid north (anticlockwise positive), "
+            f"computed at E={centre[0]:.3f} N={centre[1]:.3f}")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -492,11 +565,12 @@ def attach_pset(f: ifcopenshell.file, owner_history, product, attributes: dict, 
 
 def convert(cj: dict, project_name: str, false_origin: tuple,
             epsg_code: int, crs_name: str, schema: dict,
-            ifc_schema: str) -> tuple[ifcopenshell.file, dict]:
+            ifc_schema: str, true_north_xy: tuple[float, float] = GRID_NORTH
+            ) -> tuple[ifcopenshell.file, dict]:
     f = ifcopenshell.file(schema=ifc_schema)
     owner_history = create_owner_history(f)
     units = create_units(f)
-    context, body_context = create_context(f)
+    context, body_context = create_context(f, true_north_xy)
     create_projected_crs_and_map_conversion(f, context, false_origin, crs_name)
 
     project = f.create_entity("IfcProject", GlobalId=guid.new(), OwnerHistory=owner_history,
@@ -513,7 +587,8 @@ def convert(cj: dict, project_name: str, false_origin: tuple,
 
     site = None
     site_name = project_name
-    non_site_products = []
+    non_site_products = []   # contained in the site
+    zone_products = []       # IfcSpatialZone: referenced by the site, see is_spatial_zone()
 
     for fid, cityobject in cj["CityObjects"].items():
         entry = schema_entry_for(cityobject, schema, ifc_schema)
@@ -557,7 +632,7 @@ def convert(cj: dict, project_name: str, false_origin: tuple,
             kwargs["ObjectType"] = entry["ifc_object_type"]
         product = f.create_entity(ifc_class, **kwargs)
         attach_pset(f, owner_history, product, cityobject["attributes"], schema)
-        non_site_products.append(product)
+        (zone_products if is_spatial_zone(ifc_class, ifc_schema) else non_site_products).append(product)
         stats[ifc_class] = stats.get(ifc_class, 0) + 1
 
     if site is None:
@@ -579,6 +654,10 @@ def convert(cj: dict, project_name: str, false_origin: tuple,
         f.create_entity("IfcRelContainedInSpatialStructure", GlobalId=guid.new(),
                          OwnerHistory=owner_history, RelatingStructure=site,
                          RelatedElements=non_site_products)
+    if zone_products:
+        f.create_entity("IfcRelReferencedInSpatialStructure", GlobalId=guid.new(),
+                         OwnerHistory=owner_history, RelatingStructure=site,
+                         RelatedElements=zone_products)
 
     return f, stats
 
@@ -588,7 +667,7 @@ def convert(cj: dict, project_name: str, false_origin: tuple,
 # ══════════════════════════════════════════════════════════════════════════════
 
 def print_report(path_in: Path, path_out: Path, stats: dict, dry_run: bool, false_origin: tuple,
-                  crs_name: str, ifc_version: str):
+                  crs_name: str, ifc_version: str, true_north_text: str):
     ifc_schema, ifc_label = IFC_VERSIONS[ifc_version]
     width = 60
     print("─" * width)
@@ -602,6 +681,7 @@ def print_report(path_in: Path, path_out: Path, stats: dict, dry_run: bool, fals
     print(f"  Schema      : {ifc_schema}  ({ifc_label})")
     print(f"  CRS         : {crs_name}, vertical {CRS_VERTICAL}")
     print(f"  False origin: E={false_origin[0]}  N={false_origin[1]}  Z={false_origin[2]}")
+    print(f"  True north  : {true_north_text}")
     print()
     print("  IFC entities created:")
     label_width = max((len(cls) for cls in stats), default=0)
@@ -641,6 +721,11 @@ def main():
     parser.add_argument("--ifc-version", choices=list(IFC_VERSIONS), default=DEFAULT_IFC_VERSION,
                         help="IFC schema to write: 4.3 = IFC4X3_ADD2, 4 = IFC4 "
                              f"(default: {DEFAULT_IFC_VERSION})")
+    parser.add_argument("--true-north", action="store_true",
+                        help="Write the real direction of geographic north to TrueNorth, "
+                             "computed with pyproj at the centre of the data. Default: grid "
+                             "north (0, 1). The run stops if it cannot be computed. "
+                             "See GEOREFERENCING.md.")
     args = parser.parse_args()
 
     if args.false_origin and len(args.false_origin) not in (2, 3):
@@ -693,14 +778,25 @@ def main():
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
+    # Computed before anything is built, so a failure leaves no output behind.
+    centre = data_centre(cj)
+    true_north_xy = GRID_NORTH
+    if args.true_north:
+        try:
+            true_north_xy = compute_true_north(centre, epsg_code)
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+
     print("Converting…")
     ifc_file, stats = convert(cj, project_name, false_origin, epsg_code, crs_name, schema,
-                              IFC_VERSIONS[args.ifc_version][0])
+                              IFC_VERSIONS[args.ifc_version][0], true_north_xy)
 
     if not args.dry_run:
         ifc_file.write(str(path_out))
 
-    print_report(path_in, path_out, stats, args.dry_run, false_origin, crs_name, args.ifc_version)
+    print_report(path_in, path_out, stats, args.dry_run, false_origin, crs_name, args.ifc_version,
+                 describe_true_north(true_north_xy, centre))
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ python gml_to_ifc.py raw\GML                         # every *.gml in a folder
 python gml_to_ifc.py --output result.ifc raw\GML
 python gml_to_ifc.py --dry-run raw\GML               # convert + report, write nothing
 python gml_to_ifc.py --ifc-version 4 raw\GML         # write IFC4 instead of IFC 4.3
+python gml_to_ifc.py --true-north raw\GML            # real north direction instead of grid north
 ```
 
 | Option | Purpose |
@@ -28,6 +29,7 @@ python gml_to_ifc.py --ifc-version 4 raw\GML         # write IFC4 instead of IFC
 | `--false-origin E N [Z]` | Pin the false origin, in the inputs' own CRS. Default: the combined extent's minimum corner. |
 | `--schema PATH` | Use a different `schema.json`. |
 | `--ifc-version {4.3,4}` | IFC schema to write: `4.3` = `IFC4X3_ADD2` (default), `4` = `IFC4`. See [IFC4 output](#ifc4-output). |
+| `--true-north` | Write the real direction of geographic north to `TrueNorth`, computed at the centre of the data. Default: grid north `(0, 1)`. See [Georeferencing](#georeferencing). |
 | `--dry-run` | Convert and report without writing output. |
 
 **Requirements:** Python 3.10+, `pip install ifcopenshell pyproj`. XML parsing is stdlib-only.
@@ -152,6 +154,11 @@ re-running on a different site stays self-contained. Override with `--false-orig
 
 Datum (`SWEREF99`) and vertical datum (`RH2000`, EPSG:5613) have no CityGML-standard field to
 detect from and remain documented Sweden-specific constants.
+
+`TrueNorth` is grid north `(0, 1)` by default. `--true-north` writes the real direction instead,
+computed with `pyproj` at the centre of the data: +0.08° at the test site, up to 8.5° for SWEREF 99
+TM input. If it can't be computed, the run stops. It is off by default until BIM tools are
+verified not to apply it as a rotation on top of `IfcMapConversion`.
 
 [GEOREFERENCING.md](../GEOREFERENCING.md) walks through every step with a worked example, explains
 why each choice was made, and lists what to change if a requirement changes.

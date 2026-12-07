@@ -13,6 +13,9 @@ OLD/
 # Generated IFC output
 output/
 
+# Local test models for checking in BIM tools (Revit, Archicad) - regenerated, not tracked
+Tests/
+
 # Excel lock files
 ~$*.xlsx
 

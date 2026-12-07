@@ -14,8 +14,9 @@ test data for one city block in Stockholm (SWEREF 99 18 00 / EPSG:3011), called 
   adding one number per axis.
 - **The only loss is a millimetre rounding when coordinates are read** (at most 0.5 mm). Everything
   after that is exact. See [Precision budget](#precision-budget).
-- **One known gap is being worked on:** `TrueNorth` is written as grid north, which can be off by
-  up to 8.5° depending on the input CRS. See [In progress: true north](#in-progress-true-north).
+- **True north is opt-in.** By default `TrueNorth` is grid north, which can be off by up to 8.5°
+  depending on the input CRS. `--true-north` writes the real direction. See
+  [True north](#true-north).
 
 ## The chain, step by step
 
@@ -80,7 +81,7 @@ Easy to misread:
 | 3 | `_pos_list_points`, `VertexStore.add` | Each `gml:posList` becomes numbers. Lists with `nan`/`inf` or a broken triple are rejected and counted. Coordinates are rounded to the millimetre so shared vertices merge. They are still full map coordinates. | `155463.707 6577379.613 32.036` |
 | 4 | `main` | False origin = minimum corner of **all inputs combined**. `--false-origin E N [Z]` overrides it. | E 155429.28, N 6577226.645, H 0 |
 | 5 | `GeometryBuilder._real_coord` | Every vertex minus the origin becomes an `IfcCartesianPoint`. Every placement in the file is at (0,0,0) with no rotation, so this is the final local position. | (34.427, 152.968, 32.036) |
-| 6 | `create_context`, `create_projected_crs_and_map_conversion` | Writes the CRS and the origin (below). `TrueNorth` on the context is (0, 1). | |
+| 6 | `create_context`, `create_projected_crs_and_map_conversion` | Writes the CRS and the origin (below). `TrueNorth` on the context is (0, 1), or the computed direction with `--true-north` (see [True north](#true-north)). | |
 | 7 | `ref_lat_lon_elev` | `pyproj` converts the origin to WGS 84 for `IfcSite.RefLatitude`/`RefLongitude`. | 59°18′36.66″ N, 18°5′43.16″ E |
 
 What lands in the IFC file (decimal noise trimmed):
@@ -185,11 +186,12 @@ exist precisely to keep distortion small. At the test site, reprojecting to SWER
 (EPSG:3006) would raise the grid-north offset from 0.08° to 2.66° and the scale error from
 +0.4 ppm to −19.6 ppm. The model would also stop matching municipal data, which uses the local zone.
 
-**`TrueNorth` is currently grid north — not a deliberate choice, and being fixed.** It is written
-as (0, 1), i.e. straight up the local Y axis. True north differs by the meridian convergence:
-0.08° at the test site, but up to 8.5° for data delivered in SWEREF 99 TM. No geometry moves, but
-anything that uses north as a direction is skewed. See
-[In progress: true north](#in-progress-true-north).
+**`TrueNorth` is grid north by default; `--true-north` writes the real direction.** The default
+(0, 1), straight up the local Y axis, was never a deliberate choice: it is IFC's own default
+written out. True north differs by the meridian convergence: 0.08° at the test site, but up to
+8.5° for data delivered in SWEREF 99 TM. No geometry moves, but anything that uses north as a
+direction is skewed. The real value stays opt-in until the target BIM tools are shown not to
+misuse it. See [True north](#true-north).
 
 **`RefLatitude`/`RefLongitude` are a supplement.** Some older or simpler tools read only the site's
 latitude and longitude. `IfcMapConversion` is the authoritative record.
@@ -233,10 +235,11 @@ origin, all 1 970 GML points and all 231 detaljplan points survive writing to IF
 adding the origin bit-for-bit. What stands in the way is the millimetre rounding (both pipelines)
 and the CityJSON integer quantization (Detaljplan2IFC).
 
-## In progress: true north
+## True north
 
-**Status:** designed and prototyped, not yet in the code. Both pipelines still write
-`TrueNorth = (0, 1)`.
+**Status:** implemented in both converters as the opt-in flag `--true-north`. Without it, both
+still write grid north, `TrueNorth = (0, 1)`. It stays off by default until it has been tested in
+the target BIM tools; see [Why it is off by default](#why-it-is-off-by-default).
 
 ### The problem
 
@@ -275,58 +278,70 @@ From the IFC 4.3 specification source for
   applied by an IfcCoordinateOperation"*.
 
 So the authoritative north is already implied by the file: a tool that does real geodesy can
-derive it from `IfcMapConversion` plus the named CRS. The informational `TrueNorth` value
-contradicts that today, and tools that read it directly, which is common for sun studies, are off
-by the full convergence. Writing the correct value makes the file consistent with itself. (The
-IFC4 wording has not been checked.)
+derive it from `IfcMapConversion` plus the named CRS. The default (0, 1) contradicts that, and
+tools that read `TrueNorth` directly, which is common for sun studies, are off by the full
+convergence. `--true-north` makes the file consistent with itself. (The IFC4 wording has not been
+checked.)
 
-### Design
+### How it is computed
 
-1. **Compute it from the CRS at the centre of the model's extent.** Project the centre point and a
-   point 0.0001° (about 11 m) north of it on the same meridian. The normalised grid vector between
-   them *is* the `TrueNorth` vector, because the local axes are the grid axes (`IfcMapConversion`
-   has no rotation). This direct method has no sign convention to get wrong:
+`compute_true_north` in both `gml_to_ifc.py` and `lm_cityjson_to_ifc.py`:
+
+1. **At the centre of the data's horizontal extent**, not the false origin, which is a corner. One
+   value covers the whole model, while true north drifts slightly across a large site: at worst
+   (SWEREF 99 TM, far north) 0.02° per km. The centre keeps the edges within half of that. At the
+   test site the centre and the origin differ by 0.002°.
+2. **Directly from the projection.** The centre is converted to latitude/longitude, and two points
+   0.00005° south and north of it on the same meridian are projected back to the grid. The
+   normalised grid vector between them *is* the `TrueNorth` vector, because the local axes are the
+   grid axes (`IfcMapConversion` has no rotation). This has no sign convention to get wrong:
 
    ```python
    import math
    from pyproj import Transformer
    to_geo  = Transformer.from_crs(f"EPSG:{epsg}", "EPSG:4326", always_xy=True)
    to_grid = Transformer.from_crs("EPSG:4326", f"EPSG:{epsg}", always_xy=True)
-   lon, lat = to_geo.transform(centre_e, centre_n)
-   e0, n0 = to_grid.transform(lon, lat)
-   e1, n1 = to_grid.transform(lon, lat + 1e-4)
+   lon, lat = to_geo.transform(centre_e, centre_n, errcheck=True)
+   e0, n0 = to_grid.transform(lon, lat - 5e-5, errcheck=True)
+   e1, n1 = to_grid.transform(lon, lat + 5e-5, errcheck=True)
    length = math.hypot(e1 - e0, n1 - n0)
    true_north = ((e1 - e0) / length, (n1 - n0) / length)
    ```
 
    If `IfcMapConversion` ever gets a rotation, this vector must be rotated into the local axes too.
-2. **Write it in `create_context`** in both `gml_to_ifc.py` and `lm_cityjson_to_ifc.py`, computed
-   in `convert()` next to the existing `pyproj` call for `RefLatitude`/`RefLongitude`.
-3. **Print it in the console report**, e.g. `True north: +0.084° from grid north`.
+3. **Before anything is built.** If `pyproj` cannot compute it, the run stops with the reason and
+   writes no file, in line with the rule that nothing affecting georeferencing is guessed. Falling
+   back to (0, 1) would quietly write the value the flag exists to fix.
+4. **Reported** in the console, e.g. `True north  : +0.0837° from grid north (anticlockwise
+   positive), computed at E=155544.291 N=6577328.733`.
 
-**Prototype result (test site, centre of the GML extent):** `TrueNorth = (−0.001461, 0.999999)`,
-i.e. +0.0837° anticlockwise. This matches `pyproj`'s own `meridian_convergence` and the angle
-`ifcopenshell.util.geolocation.get_true_north()` reads back from that vector.
+### Why it is off by default
 
-One value covers the whole model, while true north drifts slightly across a large site: at worst
-(SWEREF 99 TM, far north) 0.02° per km. Using the centre keeps the edges within half of that.
+The standard says a tool must not apply `TrueNorth` as a rotation on top of `IfcMapConversion`.
+A tool that does it anyway would rotate the whole model by the convergence, which (0, 1) hides:
+at 8.5°, a point 500 m from the origin would move about 74 m. Revit's own "True North" setting
+behaves like the survey grid's north rather than geographic north, so an importer could plausibly
+treat `TrueNorth` as such a rotation. This is untested. Until Revit and Archicad have been checked
+with a `--true-north` file, the default stays at grid north, which no tool rotates by.
 
-### Open decisions
+### Verified
 
-- **If `pyproj` cannot compute it, should the run stop?** Recommended: yes, in line with the rule
-  that nothing affecting georeferencing is guessed. Falling back to (0, 1) would quietly write the
-  same wrong value as today.
-- **Centre of the extent or the false origin?** Recommended: the centre. The false origin is a
-  corner of the data; at the test site the difference is 0.002°.
+| Case | Result |
+|---|---|
+| Test site, GML2IFC (centre E 155544.291, N 6577328.733) | `TrueNorth = (−0.001461, 0.999999)`, +0.0837° |
+| Test site, Detaljplan2IFC (centre E 155533.761, N 6577453.373) | +0.0836° |
+| Haparanda, SWEREF 99 TM (65.836° N, 24.137° E) | +8.3478° |
+| Kiruna, SWEREF 99 TM | +4.8418° |
+| Malmö, SWEREF 99 TM | −1.6474° |
+| Unknown EPSG code, or no geometry | Run stops with the reason; no file written |
+| Without the flag | `TrueNorth = (0, 1)`, as before |
 
-### Verification plan
+Every computed value equals `pyproj`'s own meridian convergence at that point (to within
+5 × 10⁻¹⁰°) and the angle `ifcopenshell.util.geolocation.get_true_north()` reads back from the
+file. All outputs pass IFC schema validation in both IFC 4.3 and IFC4.
 
-- Run both pipelines and read the angle back with `ifcopenshell.util.geolocation.get_true_north()`.
-- Schema-validate the output.
-- Unit-test the function at a far-north SWEREF 99 TM point (Haparanda: expect +8.34°).
-- **Test in the target BIM tools** (Revit, Archicad). The standard forbids applying `TrueNorth` as a
-  rotation on top of `IfcMapConversion`. A tool that does it anyway would rotate the model by the
-  convergence once a real value is written, which today's (0, 1) hides.
+**Still to do:** test a `--true-north` file in Revit and Archicad. If neither rotates the model, make
+true north the default.
 
 ## What to change if requirements change
 
@@ -367,7 +382,9 @@ script's `main()`, so it is easier to read and to type into a tool's shared-coor
 
 ### True north instead of grid north
 
-Being implemented; see [In progress: true north](#in-progress-true-north).
+Pass `--true-north` to either converter. To make it the default once BIM tools are verified, flip
+the flag in both converters' `main()`, e.g. to a `--grid-north` opt-out. See
+[True north](#true-north).
 
 ### Rotation or scale in the map conversion
 
@@ -409,8 +426,8 @@ misplaced model.
 - **Alignment depends on `IfcMapConversion` support.** How faithfully a BIM tool honours it has to
   be tested per tool (e.g. Revit, Archicad). Load one model from each pipeline and compare against
   `ifc_viewer.py`.
-- **`TrueNorth` is grid north**, off by the meridian convergence: 0.08° at the test site, up to 8.5°
-  for SWEREF 99 TM input. Fix in progress; see [In progress: true north](#in-progress-true-north).
+- **`TrueNorth` is grid north unless `--true-north` is given**, off by the meridian convergence:
+  0.08° at the test site, up to 8.5° for SWEREF 99 TM input. See [True north](#true-north).
 - **The CRS record is minimal:** only `Name` identifies the projection (see above).
 - **GML2IFC's `deg_to_compound` lacks the seconds carry** that Detaljplan2IFC's version has. In rare
   cases it can write 1 000 000 microseconds in `RefLatitude`/`RefLongitude` instead of rolling over

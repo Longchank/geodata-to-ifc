@@ -31,6 +31,7 @@ python lm_cityjson_to_ifc.py input.city.json
 python lm_cityjson_to_ifc.py input.city.json --output result.ifc
 python lm_cityjson_to_ifc.py input.city.json --false-origin E N [Z]
 python lm_cityjson_to_ifc.py input.city.json --ifc-version 4    # IFC4 instead of IFC 4.3
+python lm_cityjson_to_ifc.py input.city.json --true-north       # real north instead of grid north
 ```
 
 | Option | Stage | Purpose |
@@ -41,6 +42,7 @@ python lm_cityjson_to_ifc.py input.city.json --ifc-version 4    # IFC4 instead o
 | `--project-name NAME` | 2 | `IfcProject` name. Default: the CityJSON metadata title. |
 | `--false-origin E N [Z]` | 2 | Pin the false origin, in the source file's own CRS zone. Default: the input's `transform.translate`. |
 | `--ifc-version {4.3,4}` | 2 | IFC schema to write: `4.3` = `IFC4X3_ADD2` (default), `4` = `IFC4`. Output is otherwise identical — every class used here exists in both. |
+| `--true-north` | 2 | Write the real direction of geographic north to `TrueNorth`, computed at the centre of the data. Default: grid north `(0, 1)`. |
 
 **Requirements:** Python 3.10+. Stage 1 needs no third-party packages; stage 2 needs
 `pip install ifcopenshell pyproj`.
@@ -113,6 +115,10 @@ Builds the IFC directly with `ifcopenshell` and adds what a reference model need
   file georeferences correctly with no edits. `--false-origin E N [Z]` pins a specific point.
 - **`IfcSite.RefLatitude` / `RefLongitude`** — the human-readable approximate location, via
   `pyproj`.
+- **`TrueNorth`** — grid north `(0, 1)` by default. `--true-north` writes the real direction,
+  computed with `pyproj` at the centre of the data, and stops the run if it can't be computed.
+  Off by default until BIM tools are verified not to apply it as a rotation on top of
+  `IfcMapConversion`.
 - **`BEGEES_DetaljplanBestammelse`** on every converted object (not `Pset_…`, a prefix
   buildingSMART reserves for its standard property sets), with typed Swedish plan attributes
   (`Bestammelsevarde` as `IfcText`, `SekundarEgenskapsgrans` as `IfcBoolean`, and so on).
@@ -139,6 +145,12 @@ Read from [`schema.json`](schema.json), keyed by `feature:typ` directly.
 Keying by `feature:typ` rather than by CityJSON type is deliberate: `administrativ bestämmelse`
 and `egenskapsbestämmelse` currently share `IfcCivilElement`, but keeping them as separate
 entries means either can be restyled or reclassified independently later.
+
+Mapping a provision to `IfcSpatialZone` (semantically closer, since provisions are legal zones
+rather than physical elements) works by changing its `ifc_class`, with `ifc_predefined_type`
+`USERDEFINED` and an `ifc_object_type`. Zones are then *referenced* by the site
+(`IfcRelReferencedInSpatialStructure`) instead of contained in it, as the IFC standard requires
+for spatial zones. It is not the default yet, pending a check of how BIM tools import zones.
 
 All of these classes exist in both IFC 4.3 and IFC4, so `--ifc-version 4` changes nothing here.
 If a class that exists only in 4.3 is ever introduced, give that entry an

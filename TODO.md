@@ -5,19 +5,24 @@ move any lasting explanation into the relevant README or [GEOREFERENCING.md](GEO
 
 ## 1. Raw input matches the IFC 1:1
 
-**Goal (decided 2026-12-02):** every run reproduces the raw input in the IFC exactly, every time.
+**Goal (decided 2026-12-02, coordinates revised 2026-12-04):** every run reproduces the raw input
+in the IFC, every time, with every object present and every coordinate exactly as specified below.
 
-- **In scope:** bit-exact coordinates; every raw object as its own IFC object; identical input gives
-  an identical file.
-- **Out of scope, deliberately:** attribute values as their exact original text. Typed IFC values
-  are more useful (`"ja"` becomes `IfcBoolean` true). The gaps this leaves are listed under
-  [Later: attribute gaps](#later-attribute-gaps).
+- **In scope:** every coordinate equals the raw value rounded to the nearest millimetre; every raw
+  object as its own IFC object; identical input gives an identical file.
+- **Out of scope, deliberately:**
+  - Bit-exact coordinates. Millimetres are kept: the worst case is 0.5 mm per axis per point, and
+    the model as a whole does not shift. Going exact remains an option, described in
+    [GEOREFERENCING.md](GEOREFERENCING.md#sub-millimetre-precision).
+  - Attribute values as their exact original text. Typed IFC values are more useful (`"ja"`
+    becomes `IfcBoolean` true). The gaps this leaves are listed under
+    [Later: attribute gaps](#later-attribute-gaps).
 
 **Where it stands** (measured on the test data, 2026-12-02):
 
 | | GML2IFC | Detaljplan2IFC |
 |---|---|---|
-| Distinct raw points bit-exact in the IFC | 1 188 of 1 970: 546 rounded (≤ 0.5 mm), 236 not written | 0 of 231: all rounded to the millimetre |
+| Distinct raw points in the IFC | 1 734 of 1 970, all within the 0.5 mm rounding; 236 not written | 231 of 231, all within the 0.5 mm rounding |
 | Raw objects without their own IFC object | LOD0 footprints of the 8 buildings that also have LOD2; 10 BuildingParts; 8 `trecim:Section` | none found |
 | Same input run twice | different file: random GlobalIds and the current time | same |
 | Automated tests | none | none |
@@ -29,37 +34,39 @@ move any lasting explanation into the relevant README or [GEOREFERENCING.md](GEO
   `FootPrint` representation, and each file's attributes in their own property set, so LOD0
   survey data never mixes with LOD2 data. The alternative, two overlapping buildings with the same
   `objektUUID`, doubles quantities and confuses users.
-- [ ] **B. Which timestamp to write?** Today it is the current time, so every run differs.
-  Recommended: the data's own date (latest `creationDate` in the GML, `versionGiltigFran` in the
-  detaljplan). Alternative: a fixed constant.
+- [x] **B. Which timestamp to write?** Decided 2026-12-04: **the data's own date**, instead of the
+  current time, which makes every run differ. Applies to `IfcOwnerHistory.CreationDate` and the
+  file header's time stamp.
+  - GML2IFC: the latest `core:creationDate` across all input files. In the test data these are
+    dates without a time (`2026-03-27`, `2026-03-30`), and the transport file has none.
+  - Detaljplan2IFC: `versionGiltigFran` of the plan boundary (`detaljplan` feature), e.g.
+    `2026-08-17T14:22:22.5344983+02:00`. The provisions carry none in the test data.
+  - [ ] Still open: what to write when the input has no date at all (e.g. the transport file on
+    its own).
 
 ### Phase 1: self-check and tests
 
 - [ ] **Self-check in both converters.** Write to a temporary file, re-open the IFC, re-read the raw
-  input independently, and confirm that every raw ring and line appears bit-exact (after
-  `IfcMapConversion`) in its own IFC object, and that every raw object exists exactly once with
-  nothing extra. On a mismatch, stop, name the object and file, and leave no output file. No option
-  to skip it.
+  input independently, and confirm that every raw ring and line appears in its own IFC object
+  (after `IfcMapConversion`) as the raw value rounded to the nearest millimetre, and that every raw
+  object exists exactly once with nothing extra. Points are compared against that expected value,
+  not just "within 0.5 mm", so a systematic shift can't slip through. On a mismatch, stop, name the
+  object and file, and leave no output file. No option to skip it.
 - [ ] **`tests/` with the standard library's `unittest`** and small synthetic input files committed
-  to the repo: negative heights, 4+ decimals, holes, BuildingParts, LOD0 + LOD2, Sections, objects
-  without IDs, `nan`, conflicting CRS.
+  to the repo: negative heights; coordinates with 0, 3, 4–6 and 10+ decimals and in exponent
+  notation; holes; BuildingParts; LOD0 + LOD2; Sections; objects without IDs; edges shorter than a
+  millimetre; `nan`; conflicting CRS.
 - [ ] **End-to-end test on the real test data** that runs only when the local `raw/` data is present (it is
   third-party data and not in the repo).
 
-### Phase 2: bit-exact coordinates
+### Phase 2: coordinate handling
 
-- [ ] Remove the millimetre rounding in `VertexStore.add` (both pipelines); merge only identical
-  points.
-- [ ] False origin: the exact minimum corner for easting and northing, and **0 for height**.
-  Subtracting the origin is only guaranteed exact when a coordinate lies between 1× and 2× the
-  origin, which holds for SWEREF eastings/northings on a site but not for small heights.
-- [ ] Detaljplan2IFC stage 1 writes CityJSON 1.0 **without** `transform` (plain decimal vertices,
-  allowed in 1.0); stage 2 accepts both forms. Cost: the CityJSON output can no longer move to 1.1
-  as is.
 - [ ] Bad coordinates (`nan`, `inf`, broken lists) **stop the run** in both pipelines, with a
   message naming the file and object, instead of being skipped and counted.
-- [ ] Update [GEOREFERENCING.md](GEOREFERENCING.md): precision budget, "How the false origin is
-  set" (steps 1 and 3), height origin.
+- [ ] **Edges shorter than a millimetre.** Points closer together than that can merge when
+  rounded, and an edge that collapses to zero length leaves a degenerate face. None occur in the
+  test data (shortest edge 3 mm). Decide: stop the run (recommended, in line with failing early) or
+  drop the repeated point.
 
 ### Phase 3: every raw object as its own IFC object
 
@@ -80,26 +87,33 @@ move any lasting explanation into the relevant README or [GEOREFERENCING.md](GEO
   input file's content hash plus the object's position. Property sets and relationships derive
   theirs from their owner. This also keeps BCF issues and model comparisons working across re-runs.
 - [ ] Sort the input files, so argument order doesn't change the output.
-- [ ] Timestamps as decided in B.
+- [ ] Timestamps from the data's own date, as decided in B.
 - [ ] Test that converts the same input twice and compares the files byte for byte.
 
-## 2. True north (in progress)
+## 2. True north
 
-Both pipelines write `TrueNorth = (0, 1)` (grid north). The error is 0.08° at the test site but up to
-8.5° for SWEREF 99 TM input. Design, prototype and spec quotes:
-[GEOREFERENCING.md § In progress: true north](GEOREFERENCING.md#in-progress-true-north).
+Grid north `(0, 1)` is off from true north by 0.08° at the test site and up to 8.5° for SWEREF 99
+TM input. Implemented 2026-12-04 as the opt-in flag `--true-north`; details in
+[GEOREFERENCING.md § True north](GEOREFERENCING.md#true-north).
 
-- [ ] Decide: if `pyproj` can't compute it, stop the run (recommended) or fall back to (0, 1)?
-- [ ] Decide: compute at the centre of the extent (recommended) or at the false origin?
-- [ ] Implement in `create_context` in both converters and print it in the console report.
-- [ ] Verify: read back with `ifcopenshell.util.geolocation.get_true_north()`, schema-validate,
-  unit-test at Haparanda in EPSG:3006 (expect +8.34°), and check in Revit and Archicad.
+- [x] Decided: if `pyproj` can't compute it, the run stops (no fallback to grid north).
+- [x] Decided: computed at the centre of the extent, not the false origin.
+- [x] Decided: opt-in flag, grid north stays the default until BIM tools are checked.
+- [x] Implemented in both converters, printed in the console report.
+- [x] Verified: matches `pyproj`'s meridian convergence, reads back with
+  `ifcopenshell.util.geolocation.get_true_north()`, schema-valid in IFC 4.3 and IFC4, Haparanda in
+  EPSG:3006 gives +8.35°, failures stop the run with no file.
+- [ ] **Check a `--true-north` file in Revit and Archicad**: does either rotate the model by
+  `TrueNorth`? (Part of section 3.)
+- [ ] If neither does, make true north the default (e.g. a `--grid-north` opt-out instead).
 
 ## 3. Compatibility checks in BIM tools
 
 - [ ] **`IfcMapConversion` in Revit and Archicad.** Each model has its own false origin, so the two
   pipelines' models line up only in tools that honour it. Load one model from each pipeline and
   compare against `ifc_viewer.py`.
+- [ ] **`TrueNorth` in Revit and Archicad.** Load a `--true-north` file and check that the model
+  is not rotated. Decides whether true north can become the default (section 2).
 - [ ] **`IfcSpatialZone` import in Revit**, which unblocks the paused item below.
 
 ## 4. Blocked
