@@ -35,6 +35,9 @@ Run any of them with `--help` for the full option list.
 > On Windows, the console report uses box-drawing characters. In a shell with a cp1252 code page,
 > set `PYTHONIOENCODING=utf-8` or the report will fail with a `UnicodeEncodeError`.
 
+Tests live in [`unittests/`](unittests/README.md) and run with
+`python -m unittest discover -s unittests`.
+
 ## Why IFC, and why this way
 
 - **IFC 4.3.2.0 (`IFC4X3_ADD2`) by default, IFC4 on request.** 4.3 is the first version with

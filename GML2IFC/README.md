@@ -163,6 +163,13 @@ verified not to apply it as a rotation on top of `IfcMapConversion`.
 [GEOREFERENCING.md](../GEOREFERENCING.md) walks through every step with a worked example, explains
 why each choice was made, and lists what to change if a requirement changes.
 
+## Time stamps
+
+The file header's time stamp and `IfcOwnerHistory.CreationDate` are the **latest
+`core:creationDate` in the inputs**, not the time of the run, so converting the same input again
+gives the same dates. A date without a time counts as midnight UTC. If no input has a
+`core:creationDate`, the run warns and writes the fixed placeholder `1970-01-01T00:00:00+00:00`.
+
 ## Input validation
 
 Every input is checked **before any of them is parsed**, so a bad file in a batch fails at the
@@ -176,6 +183,7 @@ A run **aborts** when:
   because guessing one mis-georeferences the whole model while still producing a file that looks
   correct;
 - the inputs **disagree on their EPSG code** — one consolidated model needs one CRS;
+- a **`core:creationDate` is not an ISO 8601 date**, since it would become the file's time stamp;
 - **`schema.json` names an IFC class or value type that doesn't exist** in IFC 4.3 or IFC4
   (after `ifc_schema_overrides`), is abstract, or is the wrong kind — or an override names an
   unknown schema.

@@ -124,6 +124,11 @@ Builds the IFC directly with `ifcopenshell` and adds what a reference model need
   (`Bestammelsevarde` as `IfcText`, `SekundarEgenskapsgrans` as `IfcBoolean`, and so on).
 - **Per-type display colour**, via `IfcStyledItem`/`IfcSurfaceStyle`, one shared style entity per
   distinct colour rather than one per object.
+- **Time stamps from the plan itself.** The file header's time stamp and
+  `IfcOwnerHistory.CreationDate` are the plan boundary's `versionGiltigFran`, not the time of the
+  run, so converting the same plan again gives the same dates. If the boundary has none, the run
+  warns and writes the fixed placeholder `1970-01-01T00:00:00+00:00`. A `versionGiltigFran` that
+  is not an ISO 8601 date stops the run.
 
 [GEOREFERENCING.md](../GEOREFERENCING.md) walks through the georeferencing steps, including the
 CityJSON quantization in stage 1, with a worked example, the reasoning, and what to change if

@@ -24,8 +24,8 @@ in the IFC, every time, with every object present and every coordinate exactly a
 |---|---|---|
 | Distinct raw points in the IFC | 1 734 of 1 970, all within the 0.5 mm rounding; 236 not written | 231 of 231, all within the 0.5 mm rounding |
 | Raw objects without their own IFC object | LOD0 footprints of the 8 buildings that also have LOD2; 10 BuildingParts; 8 `trecim:Section` | none found |
-| Same input run twice | different file: random GlobalIds and the current time | same |
-| Automated tests | none | none |
+| Same input run twice | different file: random GlobalIds (the time stamps are fixed since 2026-12-08) | same as GML2IFC |
+| Automated tests | [`unittests/`](unittests/README.md), since 2026-12-08 | same as GML2IFC |
 
 ### Decisions needed before phases 3 and 4
 
@@ -36,13 +36,14 @@ in the IFC, every time, with every object present and every coordinate exactly a
   `objektUUID`, doubles quantities and confuses users.
 - [x] **B. Which timestamp to write?** Decided 2026-12-04: **the data's own date**, instead of the
   current time, which makes every run differ. Applies to `IfcOwnerHistory.CreationDate` and the
-  file header's time stamp.
+  file header's time stamp. Implemented 2026-12-08.
   - GML2IFC: the latest `core:creationDate` across all input files. In the test data these are
     dates without a time (`2026-03-27`, `2026-03-30`), and the transport file has none.
   - Detaljplan2IFC: `versionGiltigFran` of the plan boundary (`detaljplan` feature), e.g.
     `2026-08-17T14:22:22.5344983+02:00`. The provisions carry none in the test data.
-  - [ ] Still open: what to write when the input has no date at all (e.g. the transport file on
-    its own).
+  - [x] No date at all (e.g. the transport file on its own): a warning, and the fixed placeholder
+    `1970-01-01T00:00:00+00:00` (decided 2026-12-08). A date without a time counts as midnight
+    UTC, and a date that can't be read stops the run.
 
 ### Phase 1: self-check and tests
 
@@ -52,12 +53,16 @@ in the IFC, every time, with every object present and every coordinate exactly a
   object exists exactly once with nothing extra. Points are compared against that expected value,
   not just "within 0.5 mm", so a systematic shift can't slip through. On a mismatch, stop, name the
   object and file, and leave no output file. No option to skip it.
-- [ ] **`tests/` with the standard library's `unittest`** and small synthetic input files committed
-  to the repo: negative heights; coordinates with 0, 3, 4–6 and 10+ decimals and in exponent
-  notation; holes; BuildingParts; LOD0 + LOD2; Sections; objects without IDs; edges shorter than a
-  millimetre; `nan`; conflicting CRS.
-- [ ] **End-to-end test on the real test data** that runs only when the local `raw/` data is present (it is
-  third-party data and not in the repo).
+- [x] **[`unittests/`](unittests/README.md) with the standard library's `unittest`** (2026-12-08).
+  The tests write their own small synthetic inputs rather than reading committed files. Covered:
+  negative heights; coordinates with 0–11 decimals and in exponent notation; holes;
+  BuildingParts; LOD0 + LOD2; Sections; objects without IDs; `nan` and `inf`; conflicting and
+  missing CRS; DOCTYPE; time stamps; true north; `IfcSpatialZone`. Each check was confirmed to
+  fail against a deliberately broken converter (e.g. a 0.4 mm shift, centimetre rounding, a
+  dropped hole).
+- [ ] Test for edges shorter than a millimetre, once phase 2 decides between stopping and dropping.
+- [x] **End-to-end test on the real test data** that runs only when the local `raw/` data is
+  present (it is third-party data and not in the repo).
 
 ### Phase 2: coordinate handling
 
@@ -87,7 +92,7 @@ in the IFC, every time, with every object present and every coordinate exactly a
   input file's content hash plus the object's position. Property sets and relationships derive
   theirs from their owner. This also keeps BCF issues and model comparisons working across re-runs.
 - [ ] Sort the input files, so argument order doesn't change the output.
-- [ ] Timestamps from the data's own date, as decided in B.
+- [x] Timestamps from the data's own date, as decided in B (2026-12-08).
 - [ ] Test that converts the same input twice and compares the files byte for byte.
 
 ## 2. True north

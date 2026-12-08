@@ -27,9 +27,9 @@ import re
 import json
 import math
 import sys
-import time
 import argparse
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
 
 import ifcopenshell
 import ifcopenshell.guid as guid
@@ -69,6 +69,11 @@ CRS_VERTICAL    = "RH2000"  # EPSG:5613
 # axis. Off by default until BIM tools are verified not to apply TrueNorth as a
 # rotation on top of IfcMapConversion (see GEOREFERENCING.md, "True north").
 GRID_NORTH = (0.0, 1.0)
+
+# The file's time stamps (header and IfcOwnerHistory.CreationDate) come from the
+# data's own date, not the clock, so the same input gives the same file. This
+# fixed placeholder is written, with a warning, when the input has no date.
+NO_DATE_TIME_STAMP = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 DEFAULT_SCHEMA_PATH = Path(__file__).parent / "schema.json"
 
@@ -196,7 +201,7 @@ def parse_bool(v) -> bool:
 # IFC boilerplate (project, units, context, CRS, site)
 # ══════════════════════════════════════════════════════════════════════════════
 
-def create_owner_history(f: ifcopenshell.file):
+def create_owner_history(f: ifcopenshell.file, time_stamp: datetime):
     org = f.create_entity("IfcOrganization", Name="BEGEES")
     person = f.create_entity("IfcPerson", Identification="unknown", FamilyName="unknown")
     person_org = f.create_entity("IfcPersonAndOrganization",
@@ -208,7 +213,62 @@ def create_owner_history(f: ifcopenshell.file):
                            ApplicationIdentifier="lm_cityjson_to_ifc")
     return f.create_entity("IfcOwnerHistory",
                             OwningUser=person_org, OwningApplication=app,
-                            ChangeAction="ADDED", CreationDate=int(time.time()))
+                            ChangeAction="ADDED", CreationDate=int(time_stamp.timestamp()))
+
+
+# ISO 8601 dates as the sources write them: xs:date in CityGML ("2026-03-27",
+# optionally with a zone) and date-time in the detaljplan
+# ("2026-08-17T14:22:22.5344983+02:00"). Matched by hand because Python 3.10's
+# datetime.fromisoformat() accepts neither 7 fractional digits nor "Z".
+_ISO_DATE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})"
+                          r"(?:T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?)?"
+                          r"(Z|[+-]\d{2}:\d{2})?")
+
+
+def parse_iso_date(text: str) -> datetime:
+    """A source date as a time-zone-aware datetime. No time means midnight, no
+    zone means UTC, and fractions of a second are dropped (IfcTimeStamp counts
+    whole seconds). Raises ValueError for anything else. Same function as in
+    GML2IFC/gml_to_ifc.py."""
+    m = _ISO_DATE_RE.fullmatch(text.strip())
+    if m:
+        year, month, day, hour, minute, second, zone = m.groups()
+        try:
+            if zone in (None, "Z"):
+                tz = timezone.utc
+            else:
+                sign = -1 if zone[0] == "-" else 1
+                tz = timezone(sign * timedelta(hours=int(zone[1:3]), minutes=int(zone[4:6])))
+            return datetime(int(year), int(month), int(day), int(hour or 0),
+                            int(minute or 0), int(second or 0), tzinfo=tz)
+        except ValueError:
+            pass
+    raise ValueError(f"{text.strip()!r} is not an ISO 8601 date")
+
+
+def plan_time_stamp(cj: dict) -> tuple[datetime, str]:
+    """The time stamp to write and its report line: versionGiltigFran of the
+    plan boundary (the feature:typ "detaljplan" object; the latest, should a
+    file ever hold more than one). With no date: a warning and
+    NO_DATE_TIME_STAMP, never the current time. Raises ValueError for a date
+    that can't be read."""
+    dates = []
+    for fid, cityobject in cj.get("CityObjects", {}).items():
+        attrs = cityobject.get("attributes", {})
+        text = attrs.get("versionGiltigFran")
+        if attrs.get("feature:typ") != "detaljplan" or not text or not str(text).strip():
+            continue
+        try:
+            dates.append(parse_iso_date(str(text)))
+        except ValueError as e:
+            raise ValueError(f"plan boundary {fid!r}: versionGiltigFran {e}.") from e
+    if not dates:
+        text = NO_DATE_TIME_STAMP.isoformat(timespec="seconds")
+        print(f"Warning: the plan boundary has no versionGiltigFran. The IFC file's time "
+              f"stamps are set to the fixed placeholder {text}.", file=sys.stderr)
+        return NO_DATE_TIME_STAMP, f"{text}  (placeholder: no versionGiltigFran on the plan boundary)"
+    latest = max(dates)
+    return latest, f"{latest.isoformat(timespec='seconds')}  (versionGiltigFran of the plan boundary)"
 
 
 def create_units(f: ifcopenshell.file):
@@ -565,10 +625,12 @@ def attach_pset(f: ifcopenshell.file, owner_history, product, attributes: dict, 
 
 def convert(cj: dict, project_name: str, false_origin: tuple,
             epsg_code: int, crs_name: str, schema: dict,
-            ifc_schema: str, true_north_xy: tuple[float, float] = GRID_NORTH
+            ifc_schema: str, true_north_xy: tuple[float, float] = GRID_NORTH,
+            time_stamp: datetime = NO_DATE_TIME_STAMP
             ) -> tuple[ifcopenshell.file, dict]:
     f = ifcopenshell.file(schema=ifc_schema)
-    owner_history = create_owner_history(f)
+    f.header.file_name.time_stamp = time_stamp.isoformat(timespec="seconds")
+    owner_history = create_owner_history(f, time_stamp)
     units = create_units(f)
     context, body_context = create_context(f, true_north_xy)
     create_projected_crs_and_map_conversion(f, context, false_origin, crs_name)
@@ -667,7 +729,7 @@ def convert(cj: dict, project_name: str, false_origin: tuple,
 # ══════════════════════════════════════════════════════════════════════════════
 
 def print_report(path_in: Path, path_out: Path, stats: dict, dry_run: bool, false_origin: tuple,
-                  crs_name: str, ifc_version: str, true_north_text: str):
+                  crs_name: str, ifc_version: str, true_north_text: str, time_stamp_text: str):
     ifc_schema, ifc_label = IFC_VERSIONS[ifc_version]
     width = 60
     print("─" * width)
@@ -682,6 +744,7 @@ def print_report(path_in: Path, path_out: Path, stats: dict, dry_run: bool, fals
     print(f"  CRS         : {crs_name}, vertical {CRS_VERTICAL}")
     print(f"  False origin: E={false_origin[0]}  N={false_origin[1]}  Z={false_origin[2]}")
     print(f"  True north  : {true_north_text}")
+    print(f"  Time stamp  : {time_stamp_text}")
     print()
     print("  IFC entities created:")
     label_width = max((len(cls) for cls in stats), default=0)
@@ -788,15 +851,21 @@ def main():
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
 
+    try:
+        time_stamp, time_stamp_text = plan_time_stamp(cj)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
     print("Converting…")
     ifc_file, stats = convert(cj, project_name, false_origin, epsg_code, crs_name, schema,
-                              IFC_VERSIONS[args.ifc_version][0], true_north_xy)
+                              IFC_VERSIONS[args.ifc_version][0], true_north_xy, time_stamp)
 
     if not args.dry_run:
         ifc_file.write(str(path_out))
 
     print_report(path_in, path_out, stats, args.dry_run, false_origin, crs_name, args.ifc_version,
-                 describe_true_north(true_north_xy, centre))
+                 describe_true_north(true_north_xy, centre), time_stamp_text)
 
 
 if __name__ == "__main__":
